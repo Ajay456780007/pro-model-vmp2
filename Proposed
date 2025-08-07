@@ -1,0 +1,180 @@
+import tensorflow as tf
+from tensorflow.keras import layers, models, Input
+from tensorflow.keras.utils import to_categorical
+from sklearn.metrics import classification_report
+import numpy as np
+
+# --- CBAM Module (Channel + Spatial Attention) ---
+def cbam_block(input_feature, ratio=8):
+    channel = input_feature.shape[-1]
+    
+    shared_layer_one = layers.Dense(channel // ratio,
+                                    activation='relu',
+                                    kernel_initializer='he_normal',
+                                    use_bias=True,
+                                    bias_initializer='zeros')
+    shared_layer_two = layers.Dense(channel,
+                                    kernel_initializer='he_normal',
+                                    use_bias=True,
+                                    bias_initializer='zeros')
+
+    # Channel Attention
+    avg_pool = layers.GlobalAveragePooling2D()(input_feature)
+    avg_pool = layers.Reshape((1, 1, channel))(avg_pool)
+    avg_pool = shared_layer_one(avg_pool)
+    avg_pool = shared_layer_two(avg_pool)
+
+    max_pool = layers.GlobalMaxPooling2D()(input_feature)
+    max_pool = layers.Reshape((1, 1, channel))(max_pool)
+    max_pool = shared_layer_one(max_pool)
+    max_pool = shared_layer_two(max_pool)
+
+    cbam_feature = layers.Add()([avg_pool, max_pool])
+    cbam_feature = layers.Activation('sigmoid')(cbam_feature)
+    channel_refined_feature = layers.Multiply()([input_feature, cbam_feature])
+
+    # Spatial Attention
+    avg_pool = tf.reduce_mean(channel_refined_feature, axis=-1, keepdims=True)
+    max_pool = tf.reduce_max(channel_refined_feature, axis=-1, keepdims=True)
+    concat = layers.Concatenate(axis=-1)([avg_pool, max_pool])
+    spatial_attention = layers.Conv2D(filters=1,
+                                      kernel_size=7,
+                                      strides=1,
+                                      padding='same',
+                                      activation='sigmoid',
+                                      kernel_initializer='he_normal',
+                                      use_bias=False)(concat)
+    refined_feature = layers.Multiply()([channel_refined_feature, spatial_attention])
+    return refined_feature
+
+# --- Hybrid Structural Attention Enabled Explainable CNN ---
+def build_proposed_model(input_shape, num_classes):
+    inputs = Input(shape=input_shape)
+    x = layers.Conv2D(32, (3, 3), activation='relu', padding='same')(inputs)
+    x = layers.BatchNormalization()(x)
+    x = layers.MaxPooling2D()(x)
+    
+    x = cbam_block(x)  # Attention block
+    
+    x = layers.Conv2D(64, (3, 3), activation='relu', padding='same')(x)
+    x = layers.BatchNormalization()(x)
+    x = layers.MaxPooling2D()(x)
+
+    x = cbam_block(x)  # Another attention block
+    
+    attention_map = layers.Conv2D(1, (1, 1), activation='sigmoid', name="attention_map")(x)
+    x = layers.Multiply()([x, attention_map])  # Structural attention
+
+    x = layers.GlobalAveragePooling2D()(x)
+    x = layers.Dense(64, activation='relu')(x)
+    x = layers.Dropout(0.5)(x)
+    outputs = layers.Dense(num_classes, activation='softmax', name="output")(x)
+
+    model = models.Model(inputs=inputs, outputs=[outputs, attention_map])
+    return model
+
+# --- Proposed Function to Train and Evaluate ---
+def proposed_model(x_train, x_test, y_train, y_test, epochs=10):
+    input_shape = x_train.shape[1:]
+    num_classes = len(np.unique(y_train))
+    
+    # One-hot encode labels
+    y_train_cat = to_categorical(y_train, num_classes)
+    y_test_cat = to_categorical(y_test, num_classes)
+
+    model = build_proposed_model(input_shape, num_classes)
+    
+    model.compile(optimizer='adam',
+                  loss={'output': 'categorical_crossentropy', 'attention_map': lambda y_true, y_pred: 0.0},
+                  metrics={'output': 'accuracy'})
+
+    model.fit(x_train, {'output': y_train_cat, 'attention_map': np.zeros((x_train.shape[0], 25, 25, 1))},
+              validation_data=(x_test, {'output': y_test_cat, 'attention_map': np.zeros((x_test.shape[0], 25, 25, 1))}),
+              epochs=epochs,
+              verbose=2)
+
+    y_pred_probs, _ = model.predict(x_test)
+    y_pred = np.argmax(y_pred_probs, axis=1)
+
+    print("\nClassification Report:\n")
+    print(classification_report(y_test, y_pred))
+
+    metrics = {
+        'accuracy': np.mean(y_pred == y_test),
+        'classification_report': classification_report(y_test, y_pred, output_dict=True)
+    }
+
+    return metrics
+
+
+# References
+
+1. attention=https://www.kaggle.com/code/vuppalaadithyasairam/attention-cnn-keras-implementation
+2. structural = https://sites.google.com/site/fhiroresearch/research-projects/abn
+3. grad_cam == https://github.com/ramprs/grad-cam/?tab=readme-ov-file , https://github.com/keisen/tf-keras-vis 
+
+
+# GRAD_CAM 
+
+import cv2
+
+# Grad-CAM function
+def make_gradcam_heatmap(img_array, model, last_conv_layer_name, pred_index=None):
+    grad_model = tf.keras.models.Model(
+        [model.inputs],
+        [model.get_layer(last_conv_layer_name).output, model.output]
+    )
+    
+    with tf.GradientTape() as tape:
+        conv_outputs, predictions = grad_model(img_array)
+        if pred_index is None:
+            pred_index = tf.argmax(predictions[0])
+        class_channel = predictions[:, pred_index]
+    
+    grads = tape.gradient(class_channel, conv_outputs)
+    pooled_grads = tf.reduce_mean(grads, axis=(0, 1, 2))
+    conv_outputs = conv_outputs[0]
+    heatmap = conv_outputs @ pooled_grads[..., tf.newaxis]
+    heatmap = tf.squeeze(heatmap)
+    heatmap = tf.maximum(heatmap, 0) / tf.math.reduce_max(heatmap)
+    return heatmap.numpy()
+
+
+# GRAD CAM VISUALIZATION 
+
+# Pick a test image
+idx = 0
+img = x_test[idx]
+img_array = np.expand_dims(img, axis=0)
+
+# Generate Grad-CAM heatmap
+heatmap = make_gradcam_heatmap(img_array, model, last_conv_layer_name='conv2d_2')
+
+# Convert heatmap to RGB
+heatmap_resized = cv2.resize(heatmap, (28, 28))
+heatmap_colored = cv2.applyColorMap(np.uint8(255 * heatmap_resized), cv2.COLORMAP_JET)
+heatmap_colored = cv2.cvtColor(heatmap_colored, cv2.COLOR_BGR2RGB)
+
+# Superimpose on original image
+superimposed_img = heatmap_colored * 0.4 + np.uint8(img * 255)
+
+# Show
+plt.figure(figsize=(10,4))
+plt.subplot(1, 3, 1)
+plt.title("Original")
+plt.imshow(img.squeeze(), cmap='gray')
+plt.axis('off')
+
+plt.subplot(1, 3, 2)
+plt.title("Heatmap")
+plt.imshow(heatmap, cmap='jet')
+plt.axis('off')
+
+plt.subplot(1, 3, 3)
+plt.title("Superimposed")
+plt.imshow(superimposed_img.astype('uint8'))
+plt.axis('off')
+
+plt.tight_layout()
+plt.show()
+  
